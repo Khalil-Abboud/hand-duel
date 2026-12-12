@@ -1,70 +1,110 @@
-// A small Peer-compatible transport over HTTPS. No WebRTC/NAT dependency.
-class RelayPeer {
-  constructor() {
-    this.events = {}; this.id = null; this.token = null; this.destroyed = false;
-    this.cursor = 0; this.channel = null; this.timer = null;
-    this.ready = this.request('/create', { count: selectedCardCount }).then(data => {
-      if (this.destroyed) return;
-      this.id = data.room; this.token = data.token; this.emit('open', this.id); this.poll();
-    }).catch(error => this.emit('error', error));
-  }
-  on(name, fn) { (this.events[name] ||= []).push(fn); return this; }
-  emit(name, value) { for (const fn of this.events[name] || []) fn(value); }
-  async request(path, body) {
-    const response = await fetch('https://hand-duel-mvp.grittyblimp1.chatgpt.site/api/rooms' + path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store'
-    });
-    const data = await response.json();
-    if (!response.ok) { const error = new Error(data.error || 'Connection failed'); error.type = response.status === 404 ? 'peer-unavailable' : 'network'; throw error; }
-    return data;
-  }
-  connect(room) {
-    const channel = this.makeChannel(); this.channel = channel;
-    clearTimeout(this.timer);
-    this.request('/join', { room }).then(data => {
-      if (this.destroyed) return;
-      this.id = room; this.token = data.token; this.cursor = 0;
-      channel.open = true; channel.emit('open'); this.poll();
-    }).catch(error => this.emit('error', error));
-    return channel;
-  }
-  makeChannel() {
-    const owner = this;
-    let sends = Promise.resolve();
-    return { open: false, events: {},
-      on(name, fn) { (this.events[name] ||= []).push(fn); return this; },
-      emit(name, data) { for (const fn of this.events[name] || []) fn(data); },
-      send(data) {
-        const packet = {room: owner.id, token: owner.token, data: structuredClone(data)};
-        sends = sends.then(() => owner.request('/send', packet)).catch(error => this.emit('error', error));
-      },
-      close() { this.open = false; this.emit('close'); }
-    };
-  }
-  async poll() {
-    if (this.destroyed || !this.token) return;
+// Each player has one session, one polling loop and an ordered send queue.
+class RoomConnection {
+  open = false;
+  cursor = 0;
+  sequence = 0;
+  received = 0;
+  queue = Promise.resolve();
+  controller = new AbortController();
+  interruptions = new Set();
+
+  async start(room, count) {
     try {
-      const data = await this.request('/poll', { room: this.id, token: this.token, after: this.cursor });
-      if (this.destroyed) return;
-      if (data.joined && !this.channel) {
-        this.channel = this.makeChannel(); this.emit('connection', this.channel);
-        this.channel.open = true; this.channel.emit('open');
-      }
-      for (const message of data.messages) {
-        this.cursor = message.id;
-        this.channel?.emit('data', JSON.parse(message.payload));
-      }
-      if(this.interrupted && this.channel?.open && game?.death){
-        if(side==="host") sendState();
-        else {
-          this.channel.send({type:"hello",name:playerName,secretView:secretViewEnabled});
-          if(game.death.event && Date.now()>=game.death.event.end)
-            this.channel.send({type:"penaltyDone",id:game.death.event.id});
-        }
-      }
-      this.interrupted=false;
-    } catch (error) { this.interrupted=true;if (!this.destroyed) this.emit('error', error); }
-    if (!this.destroyed) this.timer = setTimeout(() => this.poll(), 500);
+      const session = room
+        ? await this.request("/join", { room })
+        : await this.request("/create", { count });
+      if (this.closed) return;
+      this.session = { room: room || session.room, token: session.token };
+      if (room) this.activate();
+      else this.onRoom(session.room);
+      this.poll();
+    } catch (error) {
+      this.fail(error);
+    }
   }
-  destroy() { this.destroyed = true; clearTimeout(this.timer); }
+
+  get closed() {
+    return this.controller.signal.aborted;
+  }
+
+  activate() {
+    this.open = true;
+    this.onOpen();
+  }
+
+  async request(path, body) {
+    const response = await fetch("https://hand-duel-mvp.grittyblimp1.chatgpt.site/api/rooms" + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+      signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)])
+    });
+    if (!response.ok) {
+      const error = new Error("Room service returned " + response.status);
+      error.status = response.status;
+      throw error;
+    }
+    return response.json();
+  }
+
+  async withRetry(path, body) {
+    let delay = 500;
+    while (!this.closed) {
+      try {
+        const result = await this.request(path, body);
+        if (this.closed) return;
+        if (this.interruptions.delete(path) && !this.interruptions.size) this.onRecovered();
+        return result;
+      } catch (error) {
+        if (this.closed) return;
+        if (error.status < 500 && ![408, 429].includes(error.status)) throw error;
+        this.interruptions.add(path);
+        this.onInterrupted();
+        await new Promise(resolve => setTimeout(resolve, delay));
+        delay = Math.min(delay * 2, 4000);
+      }
+    }
+  }
+
+  send(message) {
+    if (!this.open) return;
+    // A lost response can cause the relay to receive the same action twice.
+    const data = { ...structuredClone(message), sequence: ++this.sequence };
+    this.queue = this.queue.then(() => this.withRetry("/send", { ...this.session, data }))
+      .catch(error => this.fail(error));
+  }
+
+  async poll() {
+    try {
+      const data = await this.withRetry("/poll", { ...this.session, after: this.cursor });
+      if (this.closed) return;
+      if (data.joined && !this.open) this.activate();
+      for (const packet of data.messages) {
+        if (this.closed) return;
+        this.cursor = packet.id;
+        const message = JSON.parse(packet.payload);
+        if (Number.isInteger(message.sequence)) {
+          if (message.sequence <= this.received) continue;
+          this.received = message.sequence;
+        }
+        this.onMessage(message);
+      }
+      if (!this.closed) this.timer = setTimeout(() => this.poll(), 500);
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+
+  fail(error) {
+    if (this.closed) return;
+    this.close();
+    this.onError(error);
+  }
+
+  close() {
+    this.open = false;
+    this.controller.abort();
+    clearTimeout(this.timer);
+  }
 }

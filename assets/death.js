@@ -49,7 +49,7 @@ function advanceDeathRound(){
   game.cardAnimations={host:false,guest:false};
   pendingChoice=null;
   game.phase=swapped?"swapped":"choose";
-  render();sendState();
+  render();
   if(swapped){
     advanceTimer=setTimeout(()=>{
       game.phase="choose";render();sendState();
@@ -75,14 +75,23 @@ function handleDeathMessage(m){
   return false;
 }
 let pendingAdvance;
-function finishPenalty(){
-  if(pendingAdvance?.game!==game || mode==="online" && game.guestDone!==game.death.event.id)return;
-  const next=pendingAdvance.next;pendingAdvance=null;next();
+function finishPenalty(timedOut = false) {
+  if (pendingAdvance?.game !== game) return;
+  if (!timedOut && mode === "online" && game.guestDone !== game.death.event.id) return;
+  clearTimeout(advanceTimer);
+  const { next } = pendingAdvance;
+  pendingAdvance = null;
+  next();
 }
 function afterReveal(next){
   const event=game.death?.event;
   if(!event){advanceTimer=setTimeout(next,1450);return;}
-  advanceTimer=setTimeout(()=>{pendingAdvance={game,next};finishPenalty();},Math.max(0,event.end-Date.now())+80);
+  advanceTimer = setTimeout(() => {
+    pendingAdvance = { game, next };
+    // A background tab may suspend the guest's animation and its acknowledgement.
+    advanceTimer = setTimeout(() => finishPenalty(true), 3000);
+    finishPenalty();
+  }, Math.max(0, event.end - Date.now()) + 80);
 }
 function recordPenalty(winner){
   const d=game.death;d.event=null;
@@ -112,6 +121,7 @@ function pose(owner,level){
 }
 const playing=new Map();
 function stopDeathEffects(){
+  if (modal.open && !modal.classList.contains("entry-dialog")) modal.close();
   cancelAnimationFrame(frame);
   playing.forEach(a=>a.pause());
   pendingAdvance=null;
@@ -148,7 +158,7 @@ function renderDeath(){
  if(!ev||seenEvent===ev.id||game.phase!=="reveal")return;
  seenEvent=ev.id;playing.forEach(a=>a.pause());let previous=ev.from,screamed=false,alarm=false,laughed=false;
  const animate=()=>{
-   if(viewGame!==game||$("gameScreen").classList.contains("hidden"))return;
+   if(viewGame!==game||game.death?.event?.id!==ev.id||game.phase!=="reveal"||$("gameScreen").classList.contains("hidden"))return;
    if(Date.now()>=ev.start-400 && !alarm){alarm=true;fx("alarm");}
    const elapsed=Math.max(0,Date.now()-ev.start),distance=ev.to-ev.from;
    let progress=elapsed/ev.step;
